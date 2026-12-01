@@ -87,6 +87,11 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["field", "value"],
                     },
                 },
+                "chunk_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["DOCUMENT", "COMMENT", "HISTORY"]},
+                    "description": "Optional filter restricting results to specific chunk types.",
+                },
                 "rerank": {
                     "type": "boolean",
                     "default": False,
@@ -144,12 +149,135 @@ TOOLS: list[dict[str, Any]] = [
                         "required": ["field", "value"],
                     },
                 },
+                "chunk_types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["DOCUMENT", "COMMENT", "HISTORY"]},
+                    "description": "Optional filter restricting retrieved chunks to specific types.",
+                },
+                "expand_document_context": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true, include recent indexed comments and history for matched documents.",
+                },
                 "rerank": {
                     "type": "boolean",
                     "default": False,
                 },
             },
             "required": ["query", "topic_ids"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_document_comments",
+        "description": "List comments indexed against a specific document UUID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "document_id": {
+                    "type": "string",
+                    "description": "UUID of the target document.",
+                },
+            },
+            "required": ["document_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "add_document_comment",
+        "description": (
+            "Add a contextual comment to an existing document. Comments are persisted immediately "
+            "and indexed into the RAG database to enrich future retrieval and synthesis."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "document_id": {
+                    "type": "string",
+                    "description": "UUID of the target document.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Comment text (Markdown supported).",
+                },
+                "author": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional author name or agent identifier.",
+                },
+                "metadata": {
+                    "type": "object",
+                    "default": {},
+                    "description": "Optional structured metadata dictionary.",
+                },
+            },
+            "required": ["document_id", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_document_history",
+        "description": "List historical records associated with a specific document UUID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "document_id": {
+                    "type": "string",
+                    "description": "UUID of the target document.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["PENDING", "VALIDATING", "QUARANTINED", "REJECTED", "INDEXING", "INDEXED", "FAILED"],
+                    "description": "Optional status filter.",
+                },
+                "record_type": {
+                    "type": "string",
+                    "enum": ["MANUAL", "DOCUMENT_REINDEXED"],
+                    "description": "Optional record type filter.",
+                },
+            },
+            "required": ["document_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "add_document_history",
+        "description": (
+            "Submit a dated historical record against a document. History records pass the topic's "
+            "semantic check before being indexed into the RAG database."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "document_id": {
+                    "type": "string",
+                    "description": "UUID of the target document.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Historical context or event description (Markdown supported).",
+                },
+                "title": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional short title for the historical record.",
+                },
+                "event_date": {
+                    "type": "string",
+                    "description": "Optional ISO-8601 timestamp when the historical event occurred.",
+                },
+                "actor": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional person or agent who recorded this history entry.",
+                },
+                "snapshot": {
+                    "type": "object",
+                    "default": {},
+                    "description": "Optional structured snapshot data.",
+                },
+            },
+            "required": ["document_id", "content"],
             "additionalProperties": False,
         },
     },
@@ -208,6 +336,8 @@ def execute_tool(
             "metadata_filters": args.get("metadata_filters", []),
             "rerank": args.get("rerank", False),
         }
+        if args.get("chunk_types") is not None:
+            payload["chunk_types"] = args["chunk_types"]
         return _call_rag_api("POST", "/rag/retrieve", payload=payload, client=client)
 
     if name == "synthesize_rag_answer":
@@ -217,10 +347,48 @@ def execute_tool(
             "top_k": args.get("top_k", 5),
             "hybrid_alpha": args.get("hybrid_alpha", 0.5),
             "metadata_filters": args.get("metadata_filters", []),
+            "expand_document_context": args.get("expand_document_context", True),
             "rerank": args.get("rerank", False),
             "stream": False,
         }
+        if args.get("chunk_types") is not None:
+            payload["chunk_types"] = args["chunk_types"]
         return _call_rag_api("POST", "/rag/synthesize", payload=payload, client=client)
+
+    if name == "list_document_comments":
+        doc_id = args["document_id"]
+        return _call_rag_api("GET", f"/documents/{doc_id}/comments", client=client)
+
+    if name == "add_document_comment":
+        doc_id = args["document_id"]
+        payload = {
+            "content": args["content"],
+            "author": args.get("author", ""),
+            "metadata": args.get("metadata", {}),
+        }
+        return _call_rag_api("POST", f"/documents/{doc_id}/comments", payload=payload, client=client)
+
+    if name == "list_document_history":
+        doc_id = args["document_id"]
+        params: list[str] = []
+        if args.get("status"):
+            params.append(f"status={args['status']}")
+        if args.get("record_type"):
+            params.append(f"record_type={args['record_type']}")
+        query_str = f"?{'&'.join(params)}" if params else ""
+        return _call_rag_api("GET", f"/documents/{doc_id}/history{query_str}", client=client)
+
+    if name == "add_document_history":
+        doc_id = args["document_id"]
+        payload = {
+            "content": args["content"],
+            "title": args.get("title", ""),
+            "actor": args.get("actor", ""),
+            "snapshot": args.get("snapshot", {}),
+        }
+        if args.get("event_date") is not None:
+            payload["event_date"] = args["event_date"]
+        return _call_rag_api("POST", f"/documents/{doc_id}/history", payload=payload, client=client)
 
     raise KeyError(f"Unknown tool: {name}")
 

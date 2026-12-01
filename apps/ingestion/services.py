@@ -3,10 +3,13 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
 from django.db import transaction
+from django.utils import timezone
 
-from apps.ingestion.models import Document
+from apps.ingestion.models import Document, DocumentComment, DocumentHistoryRecord
 from apps.ingestion.storage import save_bytes
 from apps.tenancy.models import Tenant
 from apps.topics.models import Topic
@@ -142,3 +145,113 @@ def collect_document_storage_keys(doc: Document) -> list[str]:
         if child.normalized_storage_key:
             keys.append(child.normalized_storage_key)
     return keys
+
+
+def create_document_comment(
+    *,
+    document: Document,
+    content: str,
+    author: str = "",
+    metadata: dict[str, Any] | None = None,
+    dispatch: bool = True,
+) -> DocumentComment:
+    """Persist a comment directly against a document and enqueue indexing (skips semantic gate)."""
+    from apps.ingestion.tasks import dispatch_comment_index
+
+    comment = DocumentComment.objects.create(
+        tenant=document.tenant,
+        topic=document.topic,
+        document=document,
+        author=author.strip(),
+        content=content.strip(),
+        metadata=metadata or {},
+        status=DocumentComment.Status.PENDING,
+    )
+    if dispatch:
+        dispatch_comment_index(str(comment.id))
+    return comment
+
+
+def update_document_comment(
+    *,
+    comment: DocumentComment,
+    content: str | None = None,
+    author: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    dispatch: bool = True,
+) -> DocumentComment:
+    """Update a comment and re-index its chunks."""
+    from apps.ingestion.tasks import dispatch_comment_index
+
+    if content is not None:
+        comment.content = content.strip()
+    if author is not None:
+        comment.author = author.strip()
+    if metadata is not None:
+        comment.metadata = metadata
+    comment.status = DocumentComment.Status.PENDING
+    comment.save(update_fields=["content", "author", "metadata", "status", "updated_at"])
+    if dispatch:
+        dispatch_comment_index(str(comment.id))
+    return comment
+
+
+def delete_document_comment(comment: DocumentComment) -> None:
+    """Delete a comment (its chunks are removed via CASCADE)."""
+    comment.delete()
+
+
+def create_history_record(
+    *,
+    document: Document,
+    content: str,
+    title: str = "",
+    event_date: datetime | None = None,
+    actor: str = "",
+    snapshot: dict[str, Any] | None = None,
+    record_type: str = DocumentHistoryRecord.RecordType.MANUAL,
+    dispatch: bool = True,
+) -> DocumentHistoryRecord:
+    """Persist a document history record and enqueue semantic validation -> indexing."""
+    from apps.ingestion.tasks import dispatch_history_pipeline
+
+    record = DocumentHistoryRecord.objects.create(
+        tenant=document.tenant,
+        topic=document.topic,
+        document=document,
+        record_type=record_type,
+        event_date=event_date or timezone.now(),
+        title=title.strip(),
+        content=content.strip(),
+        snapshot=snapshot or {},
+        actor=actor.strip(),
+        status=DocumentHistoryRecord.Status.PENDING,
+    )
+    if dispatch:
+        dispatch_history_pipeline(str(record.id))
+    return record
+
+
+def approve_quarantined_history_record(
+    record: DocumentHistoryRecord,
+    *,
+    dispatch: bool = True,
+) -> DocumentHistoryRecord:
+    """Approve-override a quarantined history record and dispatch indexing."""
+    from apps.ingestion.tasks import dispatch_history_index_only
+
+    record.status = DocumentHistoryRecord.Status.PENDING
+    report = dict(record.validation_report or {})
+    report["override_approved_at"] = timezone.now().isoformat()
+    record.validation_report = report
+    record.save(update_fields=["status", "validation_report", "updated_at"])
+    if dispatch:
+        dispatch_history_index_only(str(record.id))
+    return record
+
+
+def reject_quarantined_history_record(record: DocumentHistoryRecord) -> DocumentHistoryRecord:
+    """Explicitly reject a quarantined history record."""
+    record.status = DocumentHistoryRecord.Status.REJECTED
+    record.save(update_fields=["status", "updated_at"])
+    return record

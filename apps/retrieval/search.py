@@ -48,6 +48,8 @@ def hybrid_search(
             .filter(metadata_q)
             .select_related("topic", "document")
         )
+        if request_data.chunk_types:
+            base_qs = base_qs.filter(chunk_type__in=request_data.chunk_types)
 
         dense_chunks = list(
             base_qs.annotate(distance=CosineDistance("embedding", query_vec))
@@ -105,6 +107,9 @@ def hybrid_search(
             topic_id=chunk_map[cid].topic_id,
             topic_name=chunk_map[cid].topic.name,
             source_uri=chunk_map[cid].document.source_uri,
+            chunk_type=chunk_map[cid].chunk_type,
+            comment_id=chunk_map[cid].comment_id,
+            history_record_id=chunk_map[cid].history_record_id,
             chunk_index=chunk_map[cid].chunk_index,
             content=chunk_map[cid].content,
             metadata=chunk_map[cid].metadata,

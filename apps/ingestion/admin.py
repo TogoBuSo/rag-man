@@ -8,18 +8,25 @@ from django import forms
 from django.contrib import admin, messages
 from django.db.models import Count, QuerySet
 from django.http import HttpRequest
+from django.utils import timezone
 from django.utils.html import format_html
 
-from apps.ingestion.models import Document, DocumentChunk
+from apps.ingestion.models import Document, DocumentChunk, DocumentComment, DocumentHistoryRecord
 from apps.ingestion.services import (
+    approve_quarantined_history_record,
     collect_document_storage_keys,
     create_file_document,
     format_manual_text_markdown,
+    reject_quarantined_history_record,
 )
 from apps.ingestion.storage import delete_key, save_bytes
 from apps.ingestion.tasks import (
+    dispatch_comment_index,
+    dispatch_history_pipeline,
     dispatch_index_only,
     dispatch_ingestion_pipeline,
+    run_comment_index_sync,
+    run_history_pipeline_sync,
     run_ingestion_pipeline_sync,
 )
 from apps.topics.models import Topic
@@ -232,6 +239,22 @@ class DocumentChunkInline(admin.TabularInline):
         return text[:160] + ("…" if len(text) > 160 else "")
 
 
+class DocumentCommentInline(admin.TabularInline):
+    model = DocumentComment
+    extra = 1
+    fields = ("author", "content", "status", "created_at")
+    readonly_fields = ("status", "created_at")
+    ordering = ("created_at",)
+
+
+class DocumentHistoryRecordInline(admin.TabularInline):
+    model = DocumentHistoryRecord
+    extra = 1
+    fields = ("record_type", "event_date", "title", "content", "actor", "status", "semantic_score")
+    readonly_fields = ("record_type", "status", "semantic_score")
+    ordering = ("-event_date", "-created_at")
+
+
 @admin.register(Document)
 class DocumentAdmin(admin.ModelAdmin):
     class Media:
@@ -374,7 +397,34 @@ class DocumentAdmin(admin.ModelAdmin):
     def get_inlines(self, request: HttpRequest, obj: Document | None = None) -> list[type[admin.TabularInline]]:
         if obj is None:
             return []
-        return [ChildDocumentInline, DocumentChunkInline]
+        return [DocumentCommentInline, DocumentHistoryRecordInline, ChildDocumentInline, DocumentChunkInline]
+
+    def save_formset(self, request: HttpRequest, form: forms.ModelForm, formset: Any, change: bool) -> None:
+        parent_doc: Document = form.instance
+        instances = formset.save(commit=False)
+        for deleted_obj in formset.deleted_objects:
+            deleted_obj.delete()
+
+        for obj in instances:
+            if isinstance(obj, DocumentComment):
+                obj.tenant = parent_doc.tenant
+                obj.topic = parent_doc.topic
+                obj.document = parent_doc
+                obj.status = DocumentComment.Status.PENDING
+                obj.save()
+                dispatch_comment_index(str(obj.id))
+            elif isinstance(obj, DocumentHistoryRecord):
+                obj.tenant = parent_doc.tenant
+                obj.topic = parent_doc.topic
+                obj.document = parent_doc
+                if not obj.event_date:
+                    obj.event_date = timezone.now()
+                obj.status = DocumentHistoryRecord.Status.PENDING
+                obj.save()
+                dispatch_history_pipeline(str(obj.id))
+            else:
+                obj.save()
+        formset.save_m2m()
 
     def save_model(self, request: HttpRequest, obj: Document, form: forms.ModelForm, change: bool) -> None:
         super().save_model(request, obj, form, change)
@@ -488,16 +538,234 @@ class DocumentAdmin(admin.ModelAdmin):
         self.message_user(request, f"Queued full ingestion retry for {count} document(s).", level=messages.INFO)
 
 
+@admin.register(DocumentComment)
+class DocumentCommentAdmin(admin.ModelAdmin):
+    list_display = (
+        "short_id",
+        "document",
+        "tenant",
+        "topic",
+        "author",
+        "status_badge",
+        "content_preview",
+        "created_at",
+    )
+    list_filter = ("status", "tenant", "topic")
+    search_fields = ("id", "author", "content", "document__source_uri", "document__id")
+    readonly_fields = ("id", "tenant", "topic", "status", "validation_report", "created_at", "updated_at")
+    fields = (
+        "id",
+        "document",
+        "tenant",
+        "topic",
+        "author",
+        "content",
+        "metadata",
+        "status",
+        "validation_report",
+        "created_at",
+        "updated_at",
+    )
+    actions = ["reindex_comments_async", "reindex_comments_sync"]
+
+    def get_queryset(self, request: HttpRequest) -> QuerySet[DocumentComment]:
+        return super().get_queryset(request).select_related("tenant", "topic", "document")
+
+    def save_model(self, request: HttpRequest, obj: DocumentComment, form: forms.ModelForm, change: bool) -> None:
+        obj.tenant = obj.document.tenant
+        obj.topic = obj.document.topic
+        obj.status = DocumentComment.Status.PENDING
+        super().save_model(request, obj, form, change)
+        dispatch_comment_index(str(obj.id))
+        self.message_user(request, f"Queued indexing for comment {obj.id}.", level=messages.INFO)
+
+    @admin.display(description="ID")
+    def short_id(self, obj: DocumentComment) -> str:
+        return str(obj.id)[:8]
+
+    @admin.display(description="Status")
+    def status_badge(self, obj: DocumentComment) -> str:
+        color = STATUS_COLORS.get(obj.status, "#6c757d")
+        return format_html(
+            '<span style="background:{};color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;">{}</span>',
+            color,
+            obj.status,
+        )
+
+    @admin.display(description="Content")
+    def content_preview(self, obj: DocumentComment) -> str:
+        text = obj.content or ""
+        return text[:100] + ("…" if len(text) > 100 else "")
+
+    @admin.action(description="Re-index selected comments (Celery)")
+    def reindex_comments_async(self, request: HttpRequest, queryset: QuerySet[DocumentComment]) -> None:
+        count = 0
+        for comment in queryset:
+            comment.status = DocumentComment.Status.PENDING
+            comment.save(update_fields=["status", "updated_at"])
+            dispatch_comment_index(str(comment.id))
+            count += 1
+        self.message_user(request, f"Queued re-indexing for {count} comment(s).", level=messages.INFO)
+
+    @admin.action(description="Re-index selected comments (sync)")
+    def reindex_comments_sync(self, request: HttpRequest, queryset: QuerySet[DocumentComment]) -> None:
+        count = 0
+        for comment in queryset:
+            run_comment_index_sync(str(comment.id))
+            count += 1
+        self.message_user(request, f"Synchronously re-indexed {count} comment(s).", level=messages.SUCCESS)
+
+
+@admin.register(DocumentHistoryRecord)
+class DocumentHistoryRecordAdmin(admin.ModelAdmin):
+    list_display = (
+        "short_id",
+        "document",
+        "tenant",
+        "topic",
+        "record_type",
+        "event_date",
+        "title_short",
+        "status_badge",
+        "semantic_score",
+        "created_at",
+    )
+    list_filter = ("status", "record_type", "tenant", "topic")
+    search_fields = ("id", "title", "content", "actor", "document__source_uri", "document__id")
+    readonly_fields = (
+        "id",
+        "tenant",
+        "topic",
+        "status",
+        "semantic_score",
+        "validation_report",
+        "created_at",
+        "updated_at",
+    )
+    fields = (
+        "id",
+        "document",
+        "tenant",
+        "topic",
+        "record_type",
+        "event_date",
+        "title",
+        "content",
+        "actor",
+        "snapshot",
+        "status",
+        "semantic_score",
+        "validation_report",
+        "created_at",
+        "updated_at",
+    )
+    actions = [
+        "revalidate_and_index_async",
+        "revalidate_and_index_sync",
+        "approve_quarantined_records",
+        "reject_quarantined_records",
+    ]
+
+    def get_queryset(self, request: HttpRequest) -> QuerySet[DocumentHistoryRecord]:
+        return super().get_queryset(request).select_related("tenant", "topic", "document")
+
+    def save_model(
+        self, request: HttpRequest, obj: DocumentHistoryRecord, form: forms.ModelForm, change: bool
+    ) -> None:
+        obj.tenant = obj.document.tenant
+        obj.topic = obj.document.topic
+        if not obj.event_date:
+            obj.event_date = timezone.now()
+        obj.status = DocumentHistoryRecord.Status.PENDING
+        super().save_model(request, obj, form, change)
+        dispatch_history_pipeline(str(obj.id))
+        self.message_user(
+            request, f"Queued semantic validation and indexing for history record {obj.id}.", level=messages.INFO
+        )
+
+    @admin.display(description="ID")
+    def short_id(self, obj: DocumentHistoryRecord) -> str:
+        return str(obj.id)[:8]
+
+    @admin.display(description="Title")
+    def title_short(self, obj: DocumentHistoryRecord) -> str:
+        title = obj.title or ""
+        return title[:60] + ("…" if len(title) > 60 else "")
+
+    @admin.display(description="Status")
+    def status_badge(self, obj: DocumentHistoryRecord) -> str:
+        color = STATUS_COLORS.get(obj.status, "#6c757d")
+        return format_html(
+            '<span style="background:{};color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;">{}</span>',
+            color,
+            obj.status,
+        )
+
+    @admin.action(description="Re-run semantic check & index (Celery)")
+    def revalidate_and_index_async(
+        self, request: HttpRequest, queryset: QuerySet[DocumentHistoryRecord]
+    ) -> None:
+        count = 0
+        for rec in queryset:
+            rec.status = DocumentHistoryRecord.Status.PENDING
+            rec.save(update_fields=["status", "updated_at"])
+            dispatch_history_pipeline(str(rec.id))
+            count += 1
+        self.message_user(request, f"Queued semantic check & indexing for {count} history record(s).", level=messages.INFO)
+
+    @admin.action(description="Re-run semantic check & index (sync)")
+    def revalidate_and_index_sync(
+        self, request: HttpRequest, queryset: QuerySet[DocumentHistoryRecord]
+    ) -> None:
+        count = 0
+        for rec in queryset:
+            run_history_pipeline_sync(str(rec.id))
+            count += 1
+        self.message_user(request, f"Synchronously processed {count} history record(s).", level=messages.SUCCESS)
+
+    @admin.action(description="Approve override & index quarantined records")
+    def approve_quarantined_records(
+        self, request: HttpRequest, queryset: QuerySet[DocumentHistoryRecord]
+    ) -> None:
+        count = 0
+        for rec in queryset.filter(status=DocumentHistoryRecord.Status.QUARANTINED):
+            approve_quarantined_history_record(rec)
+            count += 1
+        self.message_user(request, f"Approved override & queued indexing for {count} record(s).", level=messages.INFO)
+
+    @admin.action(description="Reject quarantined records")
+    def reject_quarantined_records(
+        self, request: HttpRequest, queryset: QuerySet[DocumentHistoryRecord]
+    ) -> None:
+        count = 0
+        for rec in queryset.filter(status=DocumentHistoryRecord.Status.QUARANTINED):
+            reject_quarantined_history_record(rec)
+            count += 1
+        self.message_user(request, f"Rejected {count} quarantined history record(s).", level=messages.WARNING)
+
+
 @admin.register(DocumentChunk)
 class DocumentChunkAdmin(admin.ModelAdmin):
-    list_display = ("document", "tenant", "topic", "chunk_index", "token_count", "content_preview", "created_at")
-    list_filter = ("tenant", "topic")
+    list_display = (
+        "document",
+        "chunk_type",
+        "tenant",
+        "topic",
+        "chunk_index",
+        "token_count",
+        "content_preview",
+        "created_at",
+    )
+    list_filter = ("chunk_type", "tenant", "topic")
     search_fields = ("content", "document__source_uri", "document__id")
     readonly_fields = (
         "id",
         "tenant",
         "topic",
         "document",
+        "chunk_type",
+        "comment",
+        "history_record",
         "chunk_index",
         "token_count",
         "content",

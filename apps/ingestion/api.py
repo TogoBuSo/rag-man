@@ -9,18 +9,28 @@ from django.shortcuts import get_object_or_404
 from ninja import File, Form, Router, UploadedFile
 from ninja.errors import HttpError
 
-from apps.ingestion.models import Document
+from apps.ingestion.models import Document, DocumentComment, DocumentHistoryRecord
 from apps.ingestion.schemas import (
     ChildDocumentSummaryOut,
+    CommentCreateIn,
+    CommentOut,
+    CommentUpdateIn,
     DocumentIntakeOut,
     DocumentOut,
     DocumentUrlIn,
+    HistoryRecordCreateIn,
+    HistoryRecordOut,
     ManualTextIntakeOut,
 )
 from apps.ingestion.services import (
+    approve_quarantined_history_record,
     collect_document_storage_keys,
+    create_document_comment,
     create_file_document,
+    create_history_record,
     create_manual_text_with_attachments,
+    delete_document_comment,
+    update_document_comment,
 )
 from apps.ingestion.storage import delete_key, save_bytes
 from apps.ingestion.tasks import dispatch_ingestion_pipeline
@@ -181,6 +191,8 @@ def get_document_endpoint(request: HttpRequest, document_id: UUID) -> DocumentOu
         extracted_metadata=doc.extracted_metadata,
         validation_report=doc.validation_report,
         child_documents=children,
+        comment_count=doc.comments.count(),
+        history_count=doc.history_records.count(),
         created_at=doc.created_at,
         updated_at=doc.updated_at,
     )
@@ -196,4 +208,151 @@ def delete_document_endpoint(request: HttpRequest, document_id: UUID) -> tuple[i
     doc.delete()
     for key in storage_keys:
         delete_key(key)
+    return 204, None
+
+
+# ── Document Comments ──────────────────────────────────────────────────────────
+
+
+@router.get("/documents/{document_id}/comments", response=list[CommentOut])
+def list_document_comments_endpoint(request: HttpRequest, document_id: UUID) -> list[CommentOut]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    doc = get_object_or_404(Document.objects.for_tenant(tenant), id=document_id)
+    comments = DocumentComment.objects.for_tenant(tenant).filter(document=doc).order_by("created_at")
+    return [CommentOut.model_validate(c, from_attributes=True) for c in comments]
+
+
+@router.post("/documents/{document_id}/comments", response={202: CommentOut})
+def create_document_comment_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    payload: CommentCreateIn,
+) -> tuple[int, CommentOut]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    doc = get_object_or_404(Document.objects.for_tenant(tenant).select_related("topic"), id=document_id)
+    if not payload.content.strip():
+        raise HttpError(422, "content must not be empty.")
+    comment = create_document_comment(
+        document=doc,
+        content=payload.content,
+        author=payload.author,
+        metadata=payload.metadata,
+    )
+    return 202, CommentOut.model_validate(comment, from_attributes=True)
+
+
+@router.patch("/documents/{document_id}/comments/{comment_id}", response={202: CommentOut})
+def update_document_comment_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    comment_id: UUID,
+    payload: CommentUpdateIn,
+) -> tuple[int, CommentOut]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    comment = get_object_or_404(
+        DocumentComment.objects.for_tenant(tenant),
+        id=comment_id,
+        document_id=document_id,
+    )
+    if payload.content is not None and not payload.content.strip():
+        raise HttpError(422, "content must not be empty.")
+    updated = update_document_comment(
+        comment=comment,
+        content=payload.content,
+        author=payload.author,
+        metadata=payload.metadata,
+    )
+    return 202, CommentOut.model_validate(updated, from_attributes=True)
+
+
+@router.delete("/documents/{document_id}/comments/{comment_id}", response={204: None})
+def delete_document_comment_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    comment_id: UUID,
+) -> tuple[int, None]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    comment = get_object_or_404(
+        DocumentComment.objects.for_tenant(tenant),
+        id=comment_id,
+        document_id=document_id,
+    )
+    delete_document_comment(comment)
+    return 204, None
+
+
+# ── Document History Records ───────────────────────────────────────────────────
+
+
+@router.get("/documents/{document_id}/history", response=list[HistoryRecordOut])
+def list_document_history_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    status: str | None = None,
+    record_type: str | None = None,
+) -> list[HistoryRecordOut]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    doc = get_object_or_404(Document.objects.for_tenant(tenant), id=document_id)
+    qs = DocumentHistoryRecord.objects.for_tenant(tenant).filter(document=doc)
+    if status:
+        qs = qs.filter(status=status)
+    if record_type:
+        qs = qs.filter(record_type=record_type)
+    records = qs.order_by("-event_date", "-created_at")
+    return [HistoryRecordOut.model_validate(r, from_attributes=True) for r in records]
+
+
+@router.post("/documents/{document_id}/history", response={202: HistoryRecordOut})
+def create_document_history_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    payload: HistoryRecordCreateIn,
+) -> tuple[int, HistoryRecordOut]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    doc = get_object_or_404(Document.objects.for_tenant(tenant).select_related("topic"), id=document_id)
+    if not payload.content.strip():
+        raise HttpError(422, "content must not be empty.")
+    record = create_history_record(
+        document=doc,
+        content=payload.content,
+        title=payload.title,
+        event_date=payload.event_date,
+        actor=payload.actor,
+        snapshot=payload.snapshot,
+        record_type=DocumentHistoryRecord.RecordType.MANUAL,
+    )
+    return 202, HistoryRecordOut.model_validate(record, from_attributes=True)
+
+
+@router.post("/documents/{document_id}/history/{history_id}/approve", response={202: HistoryRecordOut})
+def approve_document_history_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    history_id: UUID,
+) -> tuple[int, HistoryRecordOut]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    record = get_object_or_404(
+        DocumentHistoryRecord.objects.for_tenant(tenant),
+        id=history_id,
+        document_id=document_id,
+    )
+    if record.status != DocumentHistoryRecord.Status.QUARANTINED:
+        raise HttpError(409, f"History record is in status {record.status}; only QUARANTINED records can be approved.")
+    approved = approve_quarantined_history_record(record)
+    return 202, HistoryRecordOut.model_validate(approved, from_attributes=True)
+
+
+@router.delete("/documents/{document_id}/history/{history_id}", response={204: None})
+def delete_document_history_endpoint(
+    request: HttpRequest,
+    document_id: UUID,
+    history_id: UUID,
+) -> tuple[int, None]:
+    tenant = request.tenant  # type: ignore[attr-defined]
+    record = get_object_or_404(
+        DocumentHistoryRecord.objects.for_tenant(tenant),
+        id=history_id,
+        document_id=document_id,
+    )
+    record.delete()
     return 204, None

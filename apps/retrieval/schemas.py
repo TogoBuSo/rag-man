@@ -19,6 +19,7 @@ class RetrieveRequest(Schema):
     top_k: int = Field(default=5, ge=1, le=50)
     hybrid_alpha: float = Field(default=0.5, ge=0.0, le=1.0)
     metadata_filters: list[MetadataFilter] = Field(default_factory=list)
+    chunk_types: list[Literal["DOCUMENT", "COMMENT", "HISTORY"]] | None = None
     rerank: bool = False
 
 
@@ -28,6 +29,9 @@ class RetrievedChunkOut(Schema):
     topic_id: UUID
     topic_name: str
     source_uri: str
+    chunk_type: str = "DOCUMENT"
+    comment_id: UUID | None = None
+    history_record_id: UUID | None = None
     chunk_index: int
     content: str
     metadata: dict[str, Any]
@@ -38,6 +42,9 @@ class RetrievedChunkOut(Schema):
 
 class SynthesizeRequest(RetrieveRequest):
     stream: bool = False
+    expand_document_context: bool = True
+    max_context_comments: int = Field(default=5, ge=0, le=20)
+    max_context_history: int = Field(default=5, ge=0, le=20)
 
 
 class SynthesizeResponse(Schema):

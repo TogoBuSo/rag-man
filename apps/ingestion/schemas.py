@@ -48,5 +48,57 @@ class DocumentOut(Schema):
     extracted_metadata: dict[str, Any]
     validation_report: dict[str, Any]
     child_documents: list[ChildDocumentSummaryOut] = Field(default_factory=list)
+    comment_count: int = 0
+    history_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class CommentCreateIn(Schema):
+    content: str = Field(..., min_length=1)
+    author: str = Field(default="", max_length=128)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CommentUpdateIn(Schema):
+    content: str | None = None
+    author: str | None = Field(default=None, max_length=128)
+    metadata: dict[str, Any] | None = None
+
+
+class CommentOut(Schema):
+    id: UUID
+    document_id: UUID
+    topic_id: UUID
+    author: str
+    content: str
+    metadata: dict[str, Any]
+    status: str
+    validation_report: dict[str, Any]
+    created_at: datetime
+    updated_at: datetime
+
+
+class HistoryRecordCreateIn(Schema):
+    content: str = Field(..., min_length=1)
+    title: str = Field(default="", max_length=255)
+    event_date: datetime | None = None
+    actor: str = Field(default="", max_length=128)
+    snapshot: dict[str, Any] = Field(default_factory=dict)
+
+
+class HistoryRecordOut(Schema):
+    id: UUID
+    document_id: UUID
+    topic_id: UUID
+    record_type: str
+    event_date: datetime | None
+    title: str
+    content: str
+    snapshot: dict[str, Any]
+    actor: str
+    status: str
+    semantic_score: float | None
+    validation_report: dict[str, Any]
     created_at: datetime
     updated_at: datetime
