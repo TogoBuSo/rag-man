@@ -2,6 +2,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     container_name: rag_man_postgres
+    restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-rag_platform}
       POSTGRES_USER: ${POSTGRES_USER:-rag_user}
@@ -19,6 +20,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: rag_man_redis
+    restart: unless-stopped
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
@@ -27,10 +29,75 @@ services:
       timeout: 5s
       retries: 10
 
+  web:
+    build: .
+    image: rag-man:latest
+    container_name: rag_man_web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      LOCAL_STORAGE_TEMP_DIR: /tmp/rag_man_uploads
+      RUN_MIGRATIONS: "true"
+    ports:
+      - "${APP_PORT:-8085}:8085"
+    volumes:
+      - uploads:/tmp/rag_man_uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8085/api/v1/openapi.json >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    image: rag-man:latest
+    container_name: rag_man_worker
+    restart: unless-stopped
+    command:
+      - celery
+      - -A
+      - config
+      - worker
+      - -Q
+      - default,parsing,llm_io,indexing
+      - --loglevel=info
+      - --concurrency=2
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      LOCAL_STORAGE_TEMP_DIR: /tmp/rag_man_uploads
+      RUN_MIGRATIONS: "false"
+    volumes:
+      - uploads:/tmp/rag_man_uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_started
+
   minio:
     profiles: ["s3"]
     image: quay.io/minio/minio:latest
     container_name: rag_man_minio
+    restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:-minioadmin}
@@ -55,4 +122,5 @@ services:
 
 volumes:
   pgdata:
+  uploads:
   miniodata:

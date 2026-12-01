@@ -7,6 +7,7 @@ import jsonschema
 import litellm
 from celery import Task, chain, shared_task
 from django.contrib.postgres.search import SearchVector
+from django.core.files.storage import default_storage
 from django.db import transaction
 
 from apps.ingestion.chunkers import chunk_markdown
@@ -74,6 +75,9 @@ def run_ingestion_pipeline_sync(document_id: str) -> str | None:
 @shared_task(bind=True, max_retries=2, default_retry_delay=5)
 def parse_document_task(self: Any, document_id: str) -> str:
     doc = Document.objects.select_related("tenant", "topic").get(id=document_id)
+    if doc.normalized_storage_key and default_storage.exists(doc.normalized_storage_key):
+        return str(doc.id)
+
     doc.status = Document.Status.PARSING
     doc.save(update_fields=["status", "updated_at"])
 
@@ -108,10 +112,20 @@ def parse_document_task(self: Any, document_id: str) -> str:
         raise
 
 
+_RETRYABLE_LLM_ERRORS = (
+    litellm.RateLimitError,
+    litellm.APIConnectionError,
+    litellm.Timeout,
+    litellm.BadGatewayError,
+    litellm.ServiceUnavailableError,
+    litellm.InternalServerError,
+)
+
+
 @shared_task(
     bind=True,
     base=_IngestionTask,
-    autoretry_for=(litellm.RateLimitError, litellm.APIConnectionError, litellm.Timeout),
+    autoretry_for=_RETRYABLE_LLM_ERRORS,
     retry_backoff=True,
     retry_jitter=True,
     max_retries=3,
@@ -266,7 +280,14 @@ def validate_and_extract_task(self: Any, document_id: str | None) -> str | None:
     return None
 
 
-@shared_task(bind=True, base=_IngestionTask, max_retries=2, default_retry_delay=5)
+@shared_task(
+    bind=True,
+    base=_IngestionTask,
+    autoretry_for=_RETRYABLE_LLM_ERRORS,
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=3,
+)
 def index_document_task(self: Any, document_id: str | None) -> str | None:
     if not document_id:
         return None
